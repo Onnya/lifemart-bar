@@ -12,28 +12,75 @@ final class OrderStore: ObservableObject {
         case unreadable
     }
 
-    @Published private(set) var order: Order?
-    @Published private(set) var lastOrder: Order?
-    @Published private(set) var statusChangedAt: Date?
+    @Published private var tracking = OrderTracking()
+    var order: Order? { tracking.order }
+    var lastOrder: Order? { tracking.lastOrder }
+    var statusChangedAt: Date? { tracking.statusChangedAt }
     @Published private(set) var problem: Problem?
     @Published private(set) var now = Date()
 
-    /// A finished order stays in the menu bar this long before the icon goes idle.
-    private let finishedOrderLinger: TimeInterval = 15 * 60
-    private var finishedAt: Date?
+    private var api: LifemartAPI?
+    private var refreshing = false
+    private var credentialsVersion = 0
     private var loadedOnce = false
     private var poller: Task<Void, Never>?
     let notifier = Notifier()
 
+    static var supportsLive: Bool {
+        #if LIVE_ACTIVITIES
+        if #available(macOS 27.3, *) {
+            return Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true
+        }
+        #endif
+        return false
+    }
+
+    @Published var useLive = supportsLive && (UserDefaults.standard.object(forKey: "useLive") as? Bool ?? true) {
+        didSet {
+            UserDefaults.standard.set(useLive, forKey: "useLive")
+            updateActivity(retry: true)
+        }
+    }
+    @Published private(set) var liveProblem: String?
+    private var syncActivity: ((LiveDelivery?, Bool) -> Void)?
+    private var stopActivity: (() async -> Void)?
+    private var stopping = false
+
+    var showMenuBar: Bool {
+        !useLive || problem == .needsCredentials || problem == .unauthorized ||
+            (order != nil && liveProblem != nil)
+    }
+
     init() {
+        #if LIVE_ACTIVITIES
+        if #available(macOS 27.3, *), Self.supportsLive {
+            let controller = LiveDeliveryController()
+            controller.onFallback = { [weak self] in self?.liveProblem = $0 }
+            syncActivity = { controller.sync($0, retry: $1) }
+            stopActivity = { await controller.shutdown() }
+        }
+        #endif
         poller = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refresh()
-                let tracking = self.order.map { !$0.stage.isFinal } ?? false
-                try? await Task.sleep(for: .seconds(tracking ? 30 : 60))
+                let active = self.order.map { !$0.stage.isFinal } ?? false
+                try? await Task.sleep(for: .seconds(active ? 30 : 60))
             }
         }
+    }
+
+    func updateActivity(retry: Bool = false) {
+        guard !stopping else { return }
+        let canShow = useLive && problem != .unauthorized && problem != .needsCredentials
+        let delivery = canShow ? LiveDelivery(order, finishedAt: tracking.finishedAt, now: Date()) : nil
+        syncActivity?(delivery, retry)
+    }
+
+    func shutdown() async {
+        stopping = true
+        poller?.cancel()
+        await stopActivity?()
     }
 
     var symbol: String {
@@ -42,27 +89,43 @@ final class OrderStore: ObservableObject {
     }
 
     func refresh() async {
-        now = Date()
-        guard let token = Credentials.token, let apiKey = Credentials.apiKey else {
+        guard !refreshing, !stopping else { return }
+        refreshing = true
+        let version = credentialsVersion
+        defer {
+            refreshing = false
+            if version != credentialsVersion { Task { await refresh() } }
+        }
+        guard problem != .needsCredentials else { return }
+        if api == nil, let token = Credentials.token, let key = Credentials.apiKey {
+            api = LifemartAPI(token: token, apiKey: key)
+        }
+        guard let api else {
             problem = .needsCredentials
-            order = nil
+            tracking = OrderTracking()
+            updateActivity()
             return
         }
-        let api = LifemartAPI(token: token, apiKey: apiKey)
         do {
             let active = try await api.activeOrders().max { $0.createdAt < $1.createdAt }
-            apply(active)
-            if order == nil && lastOrder == nil {
-                lastOrder = try await api.lastOrder()
+            var recent: Order?
+            if active == nil, tracking.needsHistory {
+                recent = try await api.lastOrder()
             }
+            guard !stopping, version == credentialsVersion else { return }
+            now = Date()
+            let changed = tracking.apply(active: active, recent: recent, now: now)
+            if let changed, loadedOnce { notifier.post(changed) }
             problem = nil
+            updateActivity()
         } catch LifemartAPI.Failure.unauthorized {
             problem = .unauthorized
+            syncActivity?(nil, false)
         } catch LifemartAPI.Failure.badResponse(let status) {
             NSLog("LifemartBar: HTTP %d", status)
             problem = .serverError(status)
-        } catch let error as DecodingError {
-            NSLog("LifemartBar: unreadable response: %@", String(describing: error))
+        } catch is DecodingError {
+            NSLog("LifemartBar: unreadable response")
             problem = .unreadable
         } catch {
             NSLog("LifemartBar: request failed: %@", String(describing: error))
@@ -72,41 +135,13 @@ final class OrderStore: ObservableObject {
     }
 
     func saveCredentials(token: String, apiKey: String) {
+        credentialsVersion += 1
+        api = nil
+        tracking = OrderTracking()
+        problem = nil
+        updateActivity()
         Credentials.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         Credentials.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { await refresh() }
-    }
-
-    private func apply(_ active: Order?) {
-        if let active {
-            if active.id != order?.id || active.stage != order?.stage {
-                statusChangedAt = now
-                if loadedOnce { notifier.post(active) }
-            }
-            order = active
-            finishedAt = active.stage.isFinal ? (finishedAt ?? now) : nil
-            return
-        }
-
-        // The order left the incomplete list: it was delivered or handed over.
-        if var current = order, !current.stage.isFinal {
-            if case .pickup = current.kind {
-                current.stage = .readyForPickup
-                current.statusText = "Можно забирать"
-            } else {
-                current.stage = .delivered
-                current.statusText = "Приятного аппетита!"
-            }
-            order = current
-            statusChangedAt = now
-            finishedAt = now
-            notifier.post(current)
-        }
-
-        if let finishedAt, now.timeIntervalSince(finishedAt) > finishedOrderLinger {
-            lastOrder = order
-            order = nil
-            self.finishedAt = nil
-        }
     }
 }

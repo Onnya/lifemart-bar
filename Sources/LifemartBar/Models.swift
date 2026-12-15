@@ -72,3 +72,18 @@ struct Order: Equatable {
     let total: Int
     let paymentTitle: String
 }
+
+extension Order {
+    var deliveryStatus: DeliveryStatus {
+        let phase: DeliveryStatus.Phase
+        switch stage {
+        case .accepted: phase = .accepted
+        case .assembled: phase = .assembled
+        case .onTheWay: phase = .onTheWay
+        case .readyForPickup: phase = .ready
+        case .delivered: phase = .delivered
+        case .other: phase = .unknown
+        }
+        return DeliveryStatus(phase: phase, pickup: kind == .pickup, eta: stage.isFinal ? nil : expectedAt)
+    }
+}

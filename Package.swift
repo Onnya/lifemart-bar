@@ -8,7 +8,8 @@ let package = Package(
         .executableTarget(
             name: "LifemartBar",
             path: "Sources/LifemartBar"
-        )
+        ),
+        .testTarget(name: "LifemartBarTests", dependencies: ["LifemartBar"])
     ],
     swiftLanguageModes: [.v5]
 )

@@ -2,7 +2,47 @@ import SwiftUI
 
 struct OrderMenu: View {
     @ObservedObject var store: OrderStore
+
+    var body: some View {
+        OrderSummary(store: store)
+        Divider()
+        Button("Открыть lifemart.ru") {
+            NSWorkspace.shared.open(URL(string: "https://lifemart.ru/")!)
+        }
+        Button("Обновить сейчас") { Task { await store.refresh() } }
+            .keyboardShortcut("r")
+        Menu("Настройки") { OrderSettings(store: store) }
+        Divider()
+        Button("Выйти") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+struct OrderSettings: View {
+    @ObservedObject var store: OrderStore
     @AppStorage(Notifier.enabledKey) private var notificationsEnabled = true
+
+    var body: some View {
+        if OrderStore.supportsLive {
+            Picker("Отображение", selection: $store.useLive) {
+                Text("Live Activity").tag(true)
+                Text("Классический режим").tag(false)
+            }
+        }
+        Toggle("Уведомления о статусе", isOn: $notificationsEnabled)
+        if store.notifier.isBlocked {
+            Button("Разрешить уведомления в macOS…") { store.notifier.openSystemSettings() }
+        } else {
+            Button("Тестовое уведомление") { store.notifier.sendTest() }
+        }
+        Button("Ввести токен…") {
+            CredentialsPrompt.run(onSave: store.saveCredentials)
+        }
+    }
+}
+
+struct OrderSummary: View {
+    @ObservedObject var store: OrderStore
 
     var body: some View {
         switch store.problem {
@@ -20,6 +60,11 @@ struct OrderMenu: View {
             EmptyView()
         }
 
+        if store.useLive, let problem = store.liveProblem {
+            Text(problem)
+            Button("Показать Live Activity") { store.updateActivity(retry: true) }
+        }
+
         if let order = store.order {
             current(order)
         } else if store.problem != .needsCredentials {
@@ -28,33 +73,6 @@ struct OrderMenu: View {
                 Text("Последний заказ \(last.code) · \(ago(last.createdAt)) назад")
             }
         }
-
-        Divider()
-
-        Button("Открыть lifemart.ru") {
-            NSWorkspace.shared.open(URL(string: "https://lifemart.ru/")!)
-        }
-        Button("Обновить сейчас") {
-            Task { await store.refresh() }
-        }
-        .keyboardShortcut("r")
-
-        Menu("Настройки") {
-            Toggle("Уведомления о статусе", isOn: $notificationsEnabled)
-            if store.notifier.isBlocked {
-                Button("Разрешить уведомления в macOS…") { store.notifier.openSystemSettings() }
-            } else {
-                Button("Тестовое уведомление") { store.notifier.sendTest() }
-            }
-            Button("Ввести токен…") {
-                CredentialsPrompt.run(onSave: store.saveCredentials)
-            }
-        }
-
-        Divider()
-
-        Button("Выйти") { NSApp.terminate(nil) }
-            .keyboardShortcut("q")
     }
 
     @ViewBuilder

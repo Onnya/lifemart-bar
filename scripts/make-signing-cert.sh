@@ -1,17 +1,13 @@
 #!/bin/sh
-# Creates a self-signed code-signing identity in a dedicated keychain.
-# Signing every build with the same identity keeps the app's code
-# requirement stable, so the login Keychain stops asking for the password
-# after each rebuild. Run once; bundle.sh picks the identity up.
+# Create a persistent signing identity without changing system trust settings.
 set -eu
+umask 077
 
-name="LifemartBar Local Signing"
-keychain="$HOME/Library/Keychains/lifemartbar-signing.keychain-db"
-# Protects only this local signing key, not anything personal.
-password="lifemartbar"
-
-if [ -f "$keychain" ]; then
-    echo "Signing keychain already exists: $keychain"
+name="LifemartBar Local Release"
+keychain="$HOME/Library/Keychains/login.keychain-db"
+identities=$(security find-identity -p codesigning "$keychain")
+if printf '%s\n' "$identities" | grep -Fq "$name"; then
+    echo "Found $name in the login keychain."
     exit 0
 fi
 
@@ -34,12 +30,10 @@ CONF
 # /usr/bin/openssl (LibreSSL) writes a PKCS#12 that `security import` accepts.
 /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -config "$tmp/cert.conf" -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
+/usr/bin/openssl rand -hex 32 > "$tmp/passphrase"
 /usr/bin/openssl pkcs12 -export -name "$name" -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
-    -out "$tmp/identity.p12" -passout "pass:$password"
+    -out "$tmp/identity.p12" -passout "file:$tmp/passphrase"
 
-security create-keychain -p "$password" "$keychain"
-security set-keychain-settings "$keychain"
-security import "$tmp/identity.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign >/dev/null
-security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-
-echo "Created \"$name\" in $keychain"
+# Grant codesign access only to the new private key.
+security import "$tmp/identity.p12" -k "$keychain" -P "$(cat "$tmp/passphrase")" -T /usr/bin/codesign >/dev/null
+echo "Created $name in the login keychain."
